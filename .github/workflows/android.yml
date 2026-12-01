@@ -1,4 +1,4 @@
-name: Сборка APK
+name: Build APK
 
 on:
   push:
@@ -40,7 +40,7 @@ jobs:
       # Релиз выходит сам, когда в app/build.gradle.kts повышают versionName
       # (или когда пушат тег v*). Описание на двух языках: CHANGELOG.en.md и CHANGELOG.md.
       # Если релиз этой версии уже есть, push в основную ветку обновляет его описание.
-      - name: Версия
+      - name: Version
         id: ver
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,11 +64,11 @@ jobs:
           echo "update=$update" >> "$GITHUB_OUTPUT"
 
       # Gradle собирает APK без подписи: ключ ему не нужен, и сторонний код сборки его не увидит
-      - name: Сборка
+      - name: Build
         run: ./gradlew --no-daemon --max-workers=4 testDebugUnitTest lintDebug assembleRelease
 
       # Подпись — отдельным шагом: ключ из секретов есть только здесь и сразу удаляется
-      - name: Подпись
+      - name: Sign APK
         id: sign
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -101,9 +101,9 @@ jobs:
           "$bt/zipalign" -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$bt/apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias island \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
-            --out out/DynamicIsland.apk "$RUNNER_TEMP/aligned.apk"
+            --out out/OrbitBar.apk "$RUNNER_TEMP/aligned.apk"
           # Потом — что APK подписан именно им (сертификат не секрет, его видно в логе)
-          certs=$("$bt/apksigner" verify --verbose --print-certs out/DynamicIsland.apk)
+          certs=$("$bt/apksigner" verify --verbose --print-certs out/OrbitBar.apk)
           echo "$certs"
           got=$(awk 'tolower($0) ~ /certificate sha-256 digest:/ {print tolower($NF); exit}' <<<"$certs")
           if [[ "$got" != "$SIGNING_CERT_SHA256" ]]; then
@@ -116,8 +116,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.sign.outputs.signed == 'true'
         with:
-          name: DynamicIsland-apk
-          path: out/DynamicIsland.apk
+          name: OrbitBar-apk
+          path: out/OrbitBar.apk
           retention-days: 7
 
   debug-apk:
@@ -138,6 +138,9 @@ jobs:
 
       - name: Debug APK banao
         run: ./gradlew --no-daemon assembleDebug
+
+      - name: APK ka naam OrbitBar rakhein
+        run: mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/OrbitBar-debug.apk
 
       - uses: actions/upload-artifact@v4
         with:
@@ -161,31 +164,31 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: DynamicIsland-apk
+          name: OrbitBar-apk
           path: out
 
-      - name: Описание релиза из CHANGELOG.en.md и CHANGELOG.md
+      - name: Release notes from CHANGELOG.en.md and CHANGELOG.md
         run: |
           v="${TAG#v}"
           section() { awk -v v="$v" 'index($0, "## [" v "]") == 1 {f=1; next} /^## \[/ {f=0} f' "$1"; }
           {
             echo "## 🇬🇧 English"
             section CHANGELOG.en.md
-            printf '\n**Install:** download `DynamicIsland.apk` below and open it on your phone. A new version installs over the old one, your settings are kept. **Coming from 1.6.0 or older:** uninstall the old version first — once, because the app now has a new signing key.\n\n---\n\n'
+            printf '\n**Install:** download `OrbitBar.apk` below and open it on your phone. A new version installs over the old one, your settings are kept. **Coming from 1.6.0 or older:** uninstall the old version first — once, because the app now has a new signing key.\n\n---\n\n'
             echo "## 🇷🇺 Русский"
             section CHANGELOG.md
-            printf '\n**Установка:** скачайте `DynamicIsland.apk` ниже и откройте на телефоне. Новая версия ставится поверх старой, настройки сохраняются. **С версии 1.6.0 и старше:** сначала удалите старую версию — один раз, потому что у приложения новый ключ подписи.\n'
+            printf '\n**Установка:** скачайте `OrbitBar.apk` ниже и откройте на телефоне. Новая версия ставится поверх старой, настройки сохраняются. **С версии 1.6.0 и старше:** сначала удалите старую версию — один раз, потому что у приложения новый ключ подписи.\n'
           } > notes.md
           cat notes.md
 
       # Релиз выпускает сам gh — без сторонних действий, которым пришлось бы доверить право на запись
-      - name: Релиз
+      - name: Create release
         if: needs.build.outputs.release == 'true'
         run: |
-          gh release create "$TAG" out/DynamicIsland.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Dynamic Island $TAG · Динамический остров" --notes-file notes.md --latest
+          gh release create "$TAG" out/OrbitBar.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "OrbitBar $TAG" --notes-file notes.md --latest
 
-      - name: Обновить описание вышедшего релиза
+      - name: Update release notes
         if: needs.build.outputs.update == 'true'
         run: |
-          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md --title "Dynamic Island $TAG · Динамический остров"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md --title "OrbitBar $TAG"
