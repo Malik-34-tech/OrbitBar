@@ -18,20 +18,15 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    // Ключ подписи в репозитории не хранится: релизный APK собирается без подписи,
-    // а подписывает его CI ключом из секретов GitHub (см. .github/workflows/android.yml).
-    // Отладочная сборка подписывается обычным отладочным ключом Android Studio.
+    // The signing key is not stored in the repository: the release APK is built unsigned,
+    // and CI signs it with a key from GitHub secrets (see .github/workflows/android.yml).
+    // A debug build is signed with the usual Android Studio debug key.
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
-    }
-
-    // Имя выходного APK — OrbitBar, а не DynamicIsland
-    applicationVariants.all {
-        outputs.all { outputFileName = "OrbitBar-${buildType.name}.apk" }
     }
 
     compileOptions {
@@ -44,6 +39,15 @@ android {
     buildFeatures {
         compose = true
         aidl = true
+    }
+}
+
+// APK ka naam OrbitBar rakhein (AGP 8 ka tareeqa)
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set("OrbitBar-${variant.name}.apk")
+        }
     }
 }
 
