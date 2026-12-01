@@ -42,15 +42,6 @@ android {
     }
 }
 
-// APK ka naam OrbitBar rakhein (AGP 8 ka tareeqa)
-androidComponents {
-    onVariants { variant ->
-        variant.outputs.forEach { output ->
-            output.outputFileName.set("OrbitBar-${variant.name}.apk")
-        }
-    }
-}
-
 dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
