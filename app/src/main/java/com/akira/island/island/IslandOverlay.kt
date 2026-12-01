@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.zIndex
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
@@ -55,6 +56,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -212,6 +214,179 @@ fun IslandOverlay(
         }
     }
     val chronoActive = chrono.values.filterNot { it.finished(chronoNow) }
+
+    // «История уведомлений»: уведомление уходит из острова ровно к своему сроку; пока экран погашен, ожидание
+    // стоит — со включением экрана пересчитываем. Выключили историю — список очищается
+    LaunchedEffect(inbox, screenOn, s.historyMinutes) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            Inbox.prune(now)
+            val next = Inbox.nextExpiry(now) ?: break
+            delay(next + 50)
+        }
+    }
+
+    // Пробная «живая активность» исчезает по времени, даже если таймер удаления не сработал (сон телефона)
+    val hasExpiring = live.values.any { it.expiresAt > 0 }
+    var wallNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasExpiring) {
+        while (hasExpiring) {
+            wallNow = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    // Навигатор, у которого в уведомлении пусто, дополняется тем, что видно на его экране
+    val screenNav by NavScreen.data.collectAsState()
+    val liveActive = live.values.filter { it.expiresAt == 0L || wallNow < it.expiresAt }
+        .map { NavScreen.merge(it, screenNav[it.pkg]) }
+        .let { list -> list + screenNav.values.filter { sn -> sn.distance != null && list.none { it.pkg == sn.pkg } }.map(NavScreen::synthetic) }
+
+    val call = if (!s.cardCall) null else {
+        val tel = calls[CallMonitor.KEY]
+        val fromApp = calls.filterKeys { it != CallMonitor.KEY }.values.maxByOrNull { it.postTime }
+        when {
+            fromApp == null -> tel
+            tel == null -> fromApp
+            // У звонилки богаче карточка (имя, фото, кнопки), а состояние надёжнее у телефона
+            else -> fromApp.copy(
+                incoming = tel.incoming,
+                base = if (!tel.incoming && fromApp.incoming) tel.base else fromApp.base,
+                avatar = fromApp.avatar ?: tel.avatar,
+            )
+        }
+    }
+    // Смахнутый входящий не показываем, пока звонит (сбрасывает служба, когда звонить перестали)
+    val callHidden by IslandBus.callHidden.collectAsState()
+    val acts = buildList {
+        // Входящий звонок важнее всего, как на iPhone
+        if (call != null && call.incoming && !callHidden) add(Act.CallA(call))
+        notice?.let { n ->
+            // Hide only the presentation while its source is in front. Do not cancel the Android
+            // notification or remove history; returning before expiry can show the banner again.
+            val source = n.message?.pkg ?: n.live?.pkg ?: n.openPkg ?: n.alarm?.pkg
+            if (!s.hideWhenSourceOpen || source == null || source != foreground) add(Act.NoticeA(n))
+        }
+
+        val persistent = mutableListOf<Act>()
+        val t = timer
+        if (t != null && t.ringing) persistent += Act.TimerA(t)
+        // Оплата телефоном — пока ждём терминал, она главнее остального
+        payReady?.let { persistent += Act.PayA(it) }
+        if (call != null && !call.incoming) persistent += Act.CallA(call)
+        if (torch.on && s.cardTorch) persistent += Act.TorchA(torch)
+        if (t != null && !t.ringing) persistent += Act.TimerA(t)
+        if (s.cardLive) liveActive.maxByOrNull { it.postTime }?.let { persistent += Act.LiveA(it) }
+        stopwatch?.let { persistent += Act.StopwatchA(it) }
+        chronoActive.filter { if (it.recording) s.cardRecording else s.cardTimer }
+            .maxByOrNull { it.postTime }?.let { persistent += Act.ChronoA(it) }
+        val m = media
+        if (s.cardMedia && m != null && !(s.hideWhenPlayerOpen && foreground == m.pkg)) {
+            val at = if (s.preferMusic && m.playing) persistent.indexOfFirst {
+                it !is Act.PayA && it !is Act.CallA && !(it is Act.TimerA && it.t.ringing)
+            }.let { if (it < 0) persistent.size else it } else persistent.size
+            persistent.add(at, Act.MediaA(m))
+        }
+        if (s.cardProgress) groupedProgress(progress.values.toList())?.let { persistent += Act.ProgressA(it) }
+        if (s.evHotspot && hotspot.enabled == true) persistent += Act.HotspotA(hotspot)
+        // «Только при подключении» — зарядка не занимает остров всё время, пока телефон заряжается
+        if (s.cardCharging && battery.charging && !s.chargingBrief) persistent += Act.ChargingA(battery)
+        if (s.historyMinutes != 0 && inbox.isNotEmpty()) persistent += Act.InboxA(inbox)
+        if (extras.weatherEnabled && !extras.briefEnabled) weather?.let { persistent += Act.WeatherA(it) }
+        // Ожидающий будильник остаётся доступен в пузырьке, не занимая основную капсулу.
+        val alarm = nextAlarm
+        if (s.cardAlarm && alarm != null && alarm.triggerAt - alarmNow in 1..ALARM_LEAD_MS) persistent += Act.AlarmA(alarm)
+
+        if (s.hideWhenSourceOpen) persistent.removeAll { it.pkg != null && it.pkg == foreground }
+
+        // Выбранная активность выходит вперёд, но звонящий таймер всегда главный
+        val ringing = (persistent.firstOrNull() as? Act.TimerA)?.t?.ringing == true || call?.incoming == true
+        val i = persistent.indexOfFirst { it.id == focus }
+        if (i > 0 && !ringing) persistent.add(0, persistent.removeAt(i))
+        addAll(persistent)
+    }
+
+    // Пока двигают ползунок «Ширина с активностью», на острове пример: стрелка и метры
+    val previewUntil by IslandBus.widthPreviewUntil.collectAsState()
+    var previewNow by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(previewUntil) {
+        while (true) {
+            previewNow = android.os.SystemClock.elapsedRealtime()
+            if (previewNow >= previewUntil) break
+            delay(250)
+        }
+    }
+    val previewing = previewNow < previewUntil
+
+    // Во время подгонки размера показываем только пустую красную капсулу
+    val primary = when {
+        calibrating || s.collapseOnShade && shadeOpen -> Act.Idle
+        previewing -> Act.LiveA(WidthDemo)
+        else -> primaryWithPendingAlarm(acts, expanded, focus)
+    }
+    val incoming = (primary as? Act.CallA)?.c?.incoming == true
+    // Две активности сразу: вторая — своей пилюлей рядом с капсулой, как в HyperOS.
+    // Пустая вторая пилюля не показывается никогда: dualAct null, пока второй активности нет.
+    // Третья и дальше активности ждут в списке acts: когда место освобождается, следующая сама
+    // становится второй пилюлей — отдельная очередь не нужна, список и так пересобирается
+    // из живых источников, а повтор той же активности обновляет её пилюлю на месте.
+    val dualAct = if (!s.dualActivity || primary.transient || incoming || calibrating || s.collapseOnShade && shadeOpen) null
+    else secondaryWithPendingAlarm(acts, primary)
+    // Вторая активность — кружком рядом, если его не выключили в «Поведении»; в режиме двух пилюль кружок не нужен
+    val secondary = if (dualAct != null || !s.bubble || primary.transient || incoming || calibrating || s.collapseOnShade && shadeOpen) null
+    else secondaryWithPendingAlarm(acts, primary)
+    val showExpanded = expanded && !primary.transient && !incoming && !calibrating && !(s.collapseOnShade && shadeOpen)
+    val h = s.height.dp
+
+    // Пузырь уходит с анимацией, поэтому помним последнюю активность в нём
+    val lastSecondary = remember { arrayOfNulls<Act>(1) }
+    if (secondary != null) lastSecondary[0] = secondary
+    val bubbleVisible = secondary != null && !showExpanded
+    // Место под пузырь читается при измерении: кадр анимации не пересобирает остров
+    val slot = animateDpAsState(if (bubbleVisible) activeHeight(s) + 6.dp else 0.dp, islandSpec(s), label = "slot")
+
+    // Вторая пилюля тоже уходит с анимацией, поэтому помним последнюю активность в ней
+    val lastDual = remember { arrayOfNulls<Act>(1) }
+    if (dualAct != null) lastDual[0] = dualAct
+    val dualVisible = dualAct != null && !showExpanded
+    // Ширина второй пилюли читается при измерении: место с другой стороны уравновешивает её,
+    // чтобы основная капсула стояла над камерой
+    val dualWidth = remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val dualSlot = animateDpAsState(
+        if (dualVisible) with(density) { dualWidth.intValue.toDp() } else 0.dp, islandSpec(s), label = "dualSlot")
+
+    // Раскрытая активность пропала (музыку закрыли, таймер отменили) — сворачиваемся, а не показываем часы
+    val focusGone = expanded && focus != null && focus != Act.Idle.id && acts.none { it.id == focus }
+    LaunchedEffect(focusGone) { if (focusGone) Controls.collapse() }
+
+    // «Сворачивать раскрытый остров»: если его столько секунд не трогают, он сворачивается сам
+    LaunchedEffect(showExpanded, s.autoCollapseSec) {
+        val limit = s.autoCollapseSec * 1000L
+        if (!showExpanded || limit <= 0) return@LaunchedEffect
+        val opened = SystemClock.elapsedRealtime()
+        while (true) {
+            val idle = SystemClock.elapsedRealtime() - maxOf(opened, IslandBus.lastTouch)
+            if (idle >= limit) break
+            delay(limit - idle)
+        }
+        Controls.collapse()
+    }
+
+    val keyguard by IslandBus.keyguard.collectAsState()
+    val autoHideEligible = shouldTimeOutIdle(s, primary is Act.Idle && secondary == null, showExpanded, calibrating, screenOn, keyguard, shadeOpen)
+    var idleTimedOut by remember { mutableStateOf(false) }
+    var idleWakeRevision by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(autoHideEligible, s.idleHideSec, idleWakeRevision) {
+        idleTimedOut = false
+        if (!autoHideEligible) return@LaunchedEffect
+        val started = SystemClock.elapsedRealtime()
+        val timeout = s.idleHideSec.coerceIn(1, 300) * 1000L
+        // Sleep to the deadline; touches extend it without a polling loop.
+        while (true) {
+            val remaining = timeout - (SystemClock.elapsedRealtime() - maxOf(started, IslandBus.lastTouch))
+            if (remaining <= 0) break
+            delay(remaining)
+     al chronoActive = chrono.values.filterNot { it.finished(chronoNow) }
 
     // «История уведомлений»: уведомление уходит из острова ровно к своему сроку; пока экран погашен, ожидание
     // стоит — со включением экрана пересчитываем. Выключили историю — список очищается
